@@ -13,11 +13,13 @@ Race your friends through the same game of Klondike solitaire. Create a game, sh
 
 ## Run it
 
+Each version tag (`v1.0.0`, …) builds a multi-arch image (amd64 and arm64) and publishes it to `ghcr.io/timothyoesch/opensolitaire`. On your server you only need [docker-compose.yml](docker-compose.yml): set `SITE_URL` in it, then
+
 ```sh
-SITE_URL=https://solitaire.example.com docker compose up -d --build
+docker compose up -d
 ```
 
-`SITE_URL` is your public address. It is baked into the page at build time so link previews (WhatsApp, iMessage, Slack…) can show the preview image; leave it out and everything else still works.
+`SITE_URL` is your public address. It is filled into the page when the container starts, so link previews (WhatsApp, iMessage, Slack…) can show the preview image; without it everything else still works.
 
 The app runs on port 8090 and game data lives in `./pb_data`. Put it behind a reverse proxy with HTTPS (Caddy, Traefik, Coolify…).
 
@@ -25,6 +27,22 @@ The app runs on port 8090 and game data lives in `./pb_data`. Put it behind a re
 
 ```sh
 docker compose exec opensolitaire /pb/pocketbase superuser upsert you@example.com 'a-long-password' --dir=/pb/pb_data
+```
+
+To update: `docker compose pull && docker compose up -d`.
+
+### Release a new version
+
+```sh
+git tag v1.0.0 && git push origin v1.0.0
+```
+
+The [Release image](.github/workflows/release-image.yml) workflow tags the image `1.0.0`, `1.0` and `latest`.
+
+### Build the image yourself
+
+```sh
+docker build -t ghcr.io/timothyoesch/opensolitaire:latest . && docker compose up -d
 ```
 
 ## Develop

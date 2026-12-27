@@ -1,12 +1,10 @@
 services:
   opensolitaire:
-    build:
-      context: .
-      args:
-        # your public URL, so link previews (WhatsApp, iMessage…) show the preview image
-        SITE_URL: ${SITE_URL:-}
-    image: opensolitaire
+    image: ghcr.io/timothyoesch/opensolitaire:latest
     restart: unless-stopped
+    environment:
+      # your public address, so link previews (WhatsApp, iMessage…) show the preview image
+      SITE_URL: https://solitaire.example.com
     ports:
       - "8090:8090"
     volumes:
