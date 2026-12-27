@@ -27,8 +27,11 @@ const props = defineProps<{
   settings: Settings
   storageKey: string
   locked?: boolean
+  // watch-only mode: shows someone else's board (view), no input, nothing saved
+  spectate?: boolean
+  view?: State | null
 }>()
-const emit = defineEmits<{ progress: [count: number]; won: [] }>()
+const emit = defineEmits<{ progress: [count: number]; won: []; board: [state: State] }>()
 
 type Src = { k: 'w' } | { k: 't'; col: number; idx: number } | { k: 'f'; suit: number }
 interface Item {
@@ -62,7 +65,7 @@ interface Saved {
   hist: State[]
   pos: number
 }
-const saved = localStorage.getItem(props.storageKey)
+const saved = props.spectate ? null : localStorage.getItem(props.storageKey)
 const initial = load()
 const hist = shallowRef<State[]>(initial.hist)
 const pos = ref(initial.pos)
@@ -79,7 +82,7 @@ function load(): Saved {
       if (data.tableau) return { hist: [data as State], pos: 0 } // saved before history existed
     } catch {}
   }
-  return { hist: [deal(props.seed)], pos: 0 }
+  return { hist: [(props.spectate && props.view) || deal(props.seed)], pos: 0 }
 }
 
 // ---------- deal animation: tableau cards leave the stock one by one ----------
@@ -94,7 +97,7 @@ if (!saved) {
     }
   }
 }
-const released = ref(saved ? Infinity : 0)
+const released = ref(saved || props.spectate ? Infinity : 0)
 
 // ---------- geometry ----------
 const geo = computed(() => {
@@ -252,7 +255,9 @@ function goTo(next: number, newHist = hist.value) {
       })
       .map((it) => ({ card: it.card, from: prevPos.get(it.card) ?? [it.x, it.y], to: [it.x, it.y] })),
   )
+  if (props.spectate) return
   localStorage.setItem(props.storageKey, JSON.stringify({ hist: hist.value, pos: pos.value }))
+  emit('board', ns)
   const after = foundationCount(ns)
   if (after !== before) emit('progress', after)
   if (isWon(ns)) emit('won')
@@ -278,8 +283,16 @@ function onKey(e: KeyboardEvent) {
   e.preventDefault()
 }
 
+// someone else's board changed: animate to it
+watch(
+  () => props.view,
+  (v) => {
+    if (props.spectate && v) goTo(0, [v])
+  },
+)
+
 const interactive = computed(
-  () => !props.locked && !autoRunning.value && !isWon(state.value) && released.value === Infinity,
+  () => !props.spectate && !props.locked && !autoRunning.value && !isWon(state.value) && released.value === Infinity,
 )
 
 function tableauTargets(card: Card, exclude: number, allowEmpty: boolean): number[] {
@@ -464,7 +477,7 @@ function cardStyle(it: Item) {
 let autoTriedFor = ''
 function maybeAutoComplete() {
   const s = state.value
-  if (autoRunning.value || isWon(s) || !allFaceUp(s) || props.locked) return
+  if (props.spectate || autoRunning.value || isWon(s) || !allFaceUp(s) || props.locked) return
   const k = JSON.stringify(s)
   if (k === autoTriedFor) return
   autoTriedFor = k
@@ -500,9 +513,11 @@ onMounted(() => {
     size.h = entry!.contentRect.height
   })
   ro.observe(root.value!)
-  window.addEventListener('keydown', onKey)
-  emit('progress', foundationCount(state.value))
-  if (isWon(state.value)) emit('won')
+  if (!props.spectate) {
+    window.addEventListener('keydown', onKey)
+    emit('progress', foundationCount(state.value))
+    if (isWon(state.value)) emit('won')
+  }
   if (released.value !== Infinity) {
     const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches
     setTimeout(() => {
@@ -598,7 +613,7 @@ const stockEmptyIcon = computed(() => (canDraw(state.value, props.settings) ? 'r
     </div>
   </div>
 
-  <div class="controls">
+  <div v-if="!spectate" class="controls">
     <button class="secondary icon" :disabled="!canUndo" aria-label="Undo" title="Undo (⌘Z)" @click="undo">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 14L4 9l5-5" /><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" /></svg>
     </button>

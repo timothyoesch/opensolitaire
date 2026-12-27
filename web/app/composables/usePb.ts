@@ -1,3 +1,4 @@
+import type { State } from '~/lib/klondike/rules'
 import PocketBase from 'pocketbase'
 
 let pb: PocketBase | null = null
@@ -19,6 +20,7 @@ export interface PlayerRecord {
   foundation: number
   finished_at: string
   gave_up: boolean
+  board?: State | null
 }
 
 export function usePb() {
