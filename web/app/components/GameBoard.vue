@@ -169,12 +169,46 @@ const items = computed<Item[]>(() => {
 })
 
 // ---------- moves ----------
-const flying = ref<Set<Card>>(new Set())
-let flyingTimer: ReturnType<typeof setTimeout> | undefined
-function markFlying(cards: Card[]) {
-  flying.value = new Set(cards)
-  clearTimeout(flyingTimer)
-  flyingTimer = setTimeout(() => (flying.value = new Set()), 260) // a bit longer than the transition
+// A card in flight: its own duration (longer for longer trips), a start delay (cards of a
+// moving stack trail each other) and how high it arcs. Each flight ends on its own timer,
+// so quick successive moves (auto-complete) don't cut earlier flights short.
+interface Flight {
+  dur: number // s
+  delay: number // s
+  lift: number // px
+}
+const flights = ref<Map<Card, Flight>>(new Map())
+// set while a drop is applied: dropped cards start from where the pointer left them
+let dropped: { cards: Set<Card>; dx: number; dy: number } | null = null
+
+function markFlying(moves: Array<{ card: Card; from: [number, number]; to: [number, number] }>) {
+  if (!moves.length) return
+  const { cw } = geo.value
+  // the stack's base card (highest on screen) leaves first, the rest trail behind it
+  const order = [...moves].sort((a, b) => a.to[1] - b.to[1] || a.to[0] - b.to[0])
+  const next = new Map(flights.value)
+  order.forEach((m, i) => {
+    const wasDropped = dropped?.cards.has(m.card)
+    const fx = m.from[0] + (wasDropped ? dropped!.dx : 0)
+    const fy = m.from[1] + (wasDropped ? dropped!.dy : 0)
+    const dist = Math.hypot(m.to[0] - fx, m.to[1] - fy)
+    const f: Flight = {
+      dur: 0.2 + Math.min(dist / (cw * 8), 1) * 0.18,
+      delay: moves.length > 1 ? i * 0.035 : 0,
+      lift: wasDropped ? 0 : Math.min(dist * 0.18, cw * 0.7),
+    }
+    next.set(m.card, f)
+    setTimeout(
+      () => {
+        if (flights.value.get(m.card) !== f) return
+        const after = new Map(flights.value)
+        after.delete(m.card)
+        flights.value = after
+      },
+      (f.dur + f.delay) * 1000 + 60,
+    )
+  })
+  flights.value = next
 }
 
 // Rendered in a fixed order (by card id) so the DOM never reorders: a moved DOM node
@@ -187,10 +221,17 @@ function doMove(m: Move) {
   const before = foundationCount(state.value)
   const ns = clone(state.value)
   applyMove(ns, m, props.settings)
-  const prevPos = new Map(items.value.map((it) => [it.card, `${it.x},${it.y}`]))
+  const prevPos = new Map(items.value.map((it) => [it.card, [it.x, it.y] as [number, number]]))
   state.value = ns
   // cards that change place fly above everything until they land
-  markFlying(items.value.filter((it) => prevPos.get(it.card) !== `${it.x},${it.y}`).map((it) => it.card))
+  markFlying(
+    items.value
+      .filter((it) => {
+        const p = prevPos.get(it.card)
+        return !p || p[0] !== it.x || p[1] !== it.y
+      })
+      .map((it) => ({ card: it.card, from: prevPos.get(it.card) ?? [it.x, it.y], to: [it.x, it.y] })),
+  )
   localStorage.setItem(props.storageKey, JSON.stringify(ns))
   const after = foundationCount(ns)
   if (after !== before) emit('progress', after)
@@ -352,7 +393,10 @@ function onPointerUp(e: PointerEvent) {
   }
   const d = dropMove(p, e.clientX, e.clientY)
   const sameSpot = d?.move.t === 't2t' && p.src.k === 't' && d.move.to === p.src.col
-  if (d && !sameSpot && !doMove(d.move)) shake(p.cards)
+  dropped = { cards: p.cards, dx: drag.dx, dy: drag.dy }
+  const ok = !!d && !sameSpot && doMove(d.move)
+  dropped = null
+  if (d && !sameSpot && !ok) shake(p.cards)
 }
 
 function isDragged(card: Card) {
@@ -363,11 +407,19 @@ function cardStyle(it: Item) {
   const dragged = isDragged(it.card)
   const x = dragged ? it.x + drag.dx : it.x
   const y = dragged ? it.y + drag.dy : it.y
+  const f = dragged ? undefined : flights.value.get(it.card)
   return {
     width: geo.value.cw + 'px',
     height: geo.value.ch + 'px',
     transform: `translate(${x}px, ${y}px)` + (dragged ? ' scale(1.06) rotate(-2deg)' : ''),
-    zIndex: dragged ? 3000 + it.z : flying.value.has(it.card) ? 2000 + it.z : it.z,
+    zIndex: dragged ? 3000 + it.z : f ? 2000 + it.z : it.z,
+    ...(f && {
+      transitionDuration: `${f.dur}s`,
+      transitionDelay: `${f.delay}s`,
+      '--dur': `${f.dur}s`,
+      '--delay': `${f.delay}s`,
+      '--lift': `${f.lift}px`,
+    }),
   }
 }
 
@@ -494,7 +546,7 @@ const stockEmptyIcon = computed(() => (canDraw(state.value, props.settings) ? 'r
       @pointerdown="onPointerDown($event, it)"
       @click="it.stock ? clickStock() : undefined"
     >
-      <div class="inner" :class="{ shake: shaking.has(it.card) }">
+      <div class="inner" :class="{ shake: shaking.has(it.card), arc: (flights.get(it.card)?.lift ?? 0) > 0 }">
         <div v-if="it.faceUp" class="face" :class="{ red: face(it.card).red }">
           <div class="idx">
             <span class="r">{{ face(it.card).rank }}</span><span class="s">{{ face(it.card).suit }}</span>
@@ -580,6 +632,24 @@ const stockEmptyIcon = computed(() => (canDraw(state.value, props.settings) ? 'r
   inset: 0;
   border-radius: var(--radius);
   overflow: hidden;
+}
+.inner.arc {
+  animation: arc var(--dur) ease-in-out var(--delay) both;
+}
+/* the outer element slides in a straight line; lifting the inner one makes the path curve */
+@keyframes arc {
+  0% {
+    transform: none;
+    box-shadow: none;
+  }
+  35% {
+    transform: translateY(calc(var(--lift) * -1)) scale(1.07);
+    box-shadow: 0 14px 26px rgba(0, 0, 0, 0.4);
+  }
+  100% {
+    transform: none;
+    box-shadow: none;
+  }
 }
 .inner.shake {
   animation: shake 0.4s ease-in-out;
