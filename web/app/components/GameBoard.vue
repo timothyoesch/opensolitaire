@@ -169,12 +169,28 @@ const items = computed<Item[]>(() => {
 })
 
 // ---------- moves ----------
+const flying = ref<Set<Card>>(new Set())
+let flyingTimer: ReturnType<typeof setTimeout> | undefined
+function markFlying(cards: Card[]) {
+  flying.value = new Set(cards)
+  clearTimeout(flyingTimer)
+  flyingTimer = setTimeout(() => (flying.value = new Set()), 260) // a bit longer than the transition
+}
+
+// Rendered in a fixed order (by card id) so the DOM never reorders: a moved DOM node
+// skips its CSS transition, which made animations only happen some of the time.
+// Stacking comes from z-index alone.
+const stableItems = computed(() => [...items.value].sort((a, b) => a.card - b.card))
+
 function doMove(m: Move) {
   if (!isLegal(state.value, m, props.settings)) return false
   const before = foundationCount(state.value)
   const ns = clone(state.value)
   applyMove(ns, m, props.settings)
+  const prevPos = new Map(items.value.map((it) => [it.card, `${it.x},${it.y}`]))
   state.value = ns
+  // cards that change place fly above everything until they land
+  markFlying(items.value.filter((it) => prevPos.get(it.card) !== `${it.x},${it.y}`).map((it) => it.card))
   localStorage.setItem(props.storageKey, JSON.stringify(ns))
   const after = foundationCount(ns)
   if (after !== before) emit('progress', after)
@@ -351,7 +367,7 @@ function cardStyle(it: Item) {
     width: geo.value.cw + 'px',
     height: geo.value.ch + 'px',
     transform: `translate(${x}px, ${y}px)` + (dragged ? ' scale(1.06) rotate(-2deg)' : ''),
-    zIndex: dragged ? 1000 + it.z : it.z,
+    zIndex: dragged ? 3000 + it.z : flying.value.has(it.card) ? 2000 + it.z : it.z,
   }
 }
 
@@ -469,7 +485,7 @@ const stockEmptyIcon = computed(() => (canDraw(state.value, props.settings) ? 'r
 
     <!-- cards -->
     <div
-      v-for="it in items"
+      v-for="it in stableItems"
       :key="it.card"
       class="card"
       :data-card="it.faceUp ? cardName(it.card) : undefined"
