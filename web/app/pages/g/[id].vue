@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { RecordSubscription } from 'pocketbase'
 import { findSolvableSeed } from '~/lib/klondike/findSeed'
+import type { State } from '~/lib/klondike/rules'
 
 const route = useRoute()
 // PocketBase ids are 15 lowercase alphanumerics. Some share targets append the share text
@@ -20,6 +21,9 @@ const showResults = ref(false)
 const copied = ref(false)
 const now = ref(Date.now())
 const host = isHost(id)
+// spectating: people who chose "Just watch", and players who are done and asked to watch
+const watcher = ref(localStorage.getItem(`spectator:${id}`) === '1')
+const watching = ref(false)
 
 const parseDate = (s: string) => (s ? Date.parse(s.replace(' ', 'T')) : NaN)
 
@@ -32,6 +36,10 @@ const phase = computed(() => {
 })
 const countdown = computed(() => Math.ceil((startedAt.value - now.value) / 1000))
 const myDone = computed(() => !!me.value && (!!me.value.finished_at || me.value.gave_up))
+// Fairness: everyone has the same deal, so a board reveals what's under your own cards.
+// Only spectators and players who are done may watch.
+const spectating = computed(() => (!me.value && watcher.value) || (myDone.value && watching.value))
+const others = computed(() => ranked.value.filter((p) => p.id !== meId.value))
 const settings = computed(() => ({ draw: game.value!.draw, maxRedeals: game.value!.max_redeals }))
 
 function finishMs(p: PlayerRecord) {
@@ -123,6 +131,10 @@ onMounted(async () => {
 })
 onBeforeUnmount(() => {
   clearInterval(timer)
+  if (boardTimer) {
+    clearTimeout(boardTimer)
+    flushBoard()
+  }
   unsubs.forEach((u) => u().catch(() => {}))
 })
 
@@ -172,6 +184,39 @@ function updateMe(data: Partial<PlayerRecord>) {
   const run = updates.then(async () => upsert(await pb.collection('players').update<PlayerRecord>(id, data)))
   updates = run.catch(() => {})
   return run
+}
+
+// my board, shared (throttled) so others can watch it
+let pendingBoard: State | null = null
+let boardTimer: ReturnType<typeof setTimeout> | undefined
+function onBoard(state: State) {
+  pendingBoard = state
+  boardTimer ??= setTimeout(flushBoard, 300)
+}
+function flushBoard() {
+  boardTimer = undefined
+  if (!pendingBoard) return
+  const board = pendingBoard
+  pendingBoard = null
+  updateMe({ board })
+}
+
+function justWatch() {
+  localStorage.setItem(`spectator:${id}`, '1')
+  watcher.value = true
+}
+function stopWatching() {
+  localStorage.removeItem(`spectator:${id}`)
+  watcher.value = false
+}
+function watchOthers() {
+  showResults.value = false
+  watching.value = true
+}
+function statusOf(p: PlayerRecord) {
+  if (p.finished_at) return `${ordinal(placeOf(p))} · ${fmt(finishMs(p))}`
+  if (p.gave_up) return 'gave up'
+  return `${p.foundation}/52`
 }
 
 function onProgress(count: number) {
@@ -263,7 +308,7 @@ function confettiStyle(n: number) {
   <main v-else-if="phase === 'loading'" class="panel"><AppLogo /><p class="muted">Loading…</p></main>
 
   <!-- not joined yet -->
-  <main v-else-if="!me" class="panel">
+  <main v-else-if="!me && !watcher" class="panel">
     <AppLogo />
     <div class="head">
       <h1>Join the race</h1>
@@ -282,6 +327,7 @@ function confettiStyle(n: number) {
     </label>
     <div class="bottom">
       <button class="big" :disabled="busy || !name.trim()" @click="join">Join</button>
+      <button class="secondary" @click="justWatch">Just watch</button>
     </div>
   </main>
 
@@ -318,7 +364,10 @@ function confettiStyle(n: number) {
     </div>
     <div class="bottom">
       <button v-if="host" class="big" @click="start">Start game</button>
-      <p v-else class="waiting">Waiting for the host to start…</p>
+      <p v-else class="waiting">
+        {{ me ? 'Waiting for the host to start…' : 'You’re watching. The boards appear when the host starts.' }}
+      </p>
+      <button v-if="!me" class="secondary" @click="stopWatching">Join the race instead</button>
       <p class="muted center">Everyone gets the same winnable deal.</p>
     </div>
   </main>
@@ -329,13 +378,18 @@ function confettiStyle(n: number) {
       <div class="hud-top">
         <span class="clock">{{ fmt(myTime) }}</span>
         <span class="chip small-chip">Draw {{ game!.draw }}</span>
+        <span v-if="spectating" class="chip small-chip watching">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z" /><circle cx="12" cy="12" r="3" /></svg>
+          Watching
+        </span>
         <span style="flex: 1" />
-        <button v-if="!myDone" class="secondary icon" aria-label="Give up" title="Give up" @click="giveUp">
+        <button v-if="!me" class="secondary" @click="stopWatching">Join</button>
+        <button v-else-if="!myDone" class="secondary icon" aria-label="Give up" title="Give up" @click="giveUp">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 21V4" /><path d="M5 4h11l-2 4 2 4H5" /></svg>
         </button>
         <button v-else class="secondary" @click="showResults = true">Results</button>
       </div>
-      <TransitionGroup tag="div" name="race" class="racers">
+      <TransitionGroup v-if="!spectating" tag="div" name="race" class="racers">
         <div v-for="p in ranked" :key="p.id" class="racer" :class="{ me: p.id === meId, out: p.gave_up }">
           <PlayerAvatar :name="p.name" :color="colorOf(p)" :size="22" />
           <span class="rname">{{ p.name }}<template v-if="p.id === meId"> (you)</template></span>
@@ -350,13 +404,23 @@ function confettiStyle(n: number) {
     </header>
 
     <div class="board-wrap">
+      <SpectatorView
+        v-if="spectating"
+        :seed="game!.seed"
+        :settings="settings"
+        :players="others"
+        :color-of="colorOf"
+        :status-of="statusOf"
+      />
       <GameBoard
+        v-else
         :seed="game!.seed"
         :settings="settings"
         :storage-key="`board:${id}:${meId}`"
         :locked="phase !== 'playing' || myDone"
         @progress="onProgress"
         @won="onWon"
+        @board="onBoard"
       />
 
       <div v-if="phase === 'countdown'" class="overlay soft">
@@ -385,7 +449,10 @@ function confettiStyle(n: number) {
             <button class="big" :disabled="busy" @click="rematch">
               {{ busy ? 'Shuffling…' : game?.next_game ? 'Join rematch' : 'Rematch' }}
             </button>
-            <button class="secondary" @click="showResults = false">Look at the board</button>
+            <button v-if="others.some((p) => !p.finished_at && !p.gave_up)" class="secondary" @click="watchOthers">
+              Watch the others
+            </button>
+            <button class="secondary" @click="showResults = false; watching = false">Look at my board</button>
           </div>
         </section>
       </div>
@@ -530,6 +597,11 @@ function confettiStyle(n: number) {
   font: 700 26px/1 var(--font-head);
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.02em;
+}
+.small-chip.watching {
+  gap: 6px;
+  color: var(--accent);
+  border-color: var(--accent);
 }
 .small-chip {
   font-size: 12px;
