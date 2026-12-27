@@ -163,25 +163,31 @@ async function copyInvite() {
   setTimeout(() => (copied.value = false), 1500)
 }
 
-async function onProgress(count: number) {
-  if (!meId.value || me.value?.foundation === count) return
-  upsert(await pb.collection('players').update<PlayerRecord>(meId.value, { foundation: count }))
+// My record's updates go out one at a time: PocketBase saves whole records, so two updates
+// in flight at once can overwrite each other (a late progress update erased finished_at).
+let updates: Promise<unknown> = Promise.resolve()
+function updateMe(data: Partial<PlayerRecord>) {
+  const id = meId.value
+  if (!id) return Promise.resolve()
+  const run = updates.then(async () => upsert(await pb.collection('players').update<PlayerRecord>(id, data)))
+  updates = run.catch(() => {})
+  return run
+}
+
+function onProgress(count: number) {
+  if (!meId.value || me.value?.foundation === count || count === 52) return // 52 is sent with the finish
+  updateMe({ foundation: count })
 }
 
 async function onWon() {
   if (!meId.value || me.value?.finished_at) return
-  upsert(
-    await pb.collection('players').update<PlayerRecord>(meId.value, {
-      foundation: 52,
-      finished_at: new Date().toISOString(),
-    }),
-  )
   showResults.value = true
+  await updateMe({ foundation: 52, finished_at: new Date().toISOString() })
 }
 
 async function giveUp() {
   if (!meId.value || !confirm('Give up this round?')) return
-  upsert(await pb.collection('players').update<PlayerRecord>(meId.value, { gave_up: true }))
+  await updateMe({ gave_up: true })
   showResults.value = true
 }
 
