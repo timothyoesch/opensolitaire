@@ -55,19 +55,31 @@ const face = (c: Card) => {
   }
 }
 
+// ---------- state & history ----------
+// Every position of the game is kept, so players can undo, redo and scrub through it.
+// A new move from an earlier position drops the positions after it.
+interface Saved {
+  hist: State[]
+  pos: number
+}
 const saved = localStorage.getItem(props.storageKey)
-const state = ref<State>(load())
+const initial = load()
+const hist = shallowRef<State[]>(initial.hist)
+const pos = ref(initial.pos)
+const state = computed(() => hist.value[pos.value]!)
 const root = ref<HTMLElement>()
 const size = reactive({ w: 360, h: 600 })
 const autoRunning = ref(false)
 
-function load(): State {
+function load(): Saved {
   if (saved) {
     try {
-      return JSON.parse(saved) as State
+      const data = JSON.parse(saved)
+      if (Array.isArray(data.hist) && data.hist[data.pos]) return data as Saved
+      if (data.tableau) return { hist: [data as State], pos: 0 } // saved before history existed
     } catch {}
   }
-  return deal(props.seed)
+  return { hist: [deal(props.seed)], pos: 0 }
 }
 
 // ---------- deal animation: tableau cards leave the stock one by one ----------
@@ -169,13 +181,12 @@ const items = computed<Item[]>(() => {
 })
 
 // ---------- moves ----------
-// A card in flight: its own duration (longer for longer trips), a start delay (cards of a
-// moving stack trail each other) and how high it arcs. Each flight ends on its own timer,
+// A card in flight: its own duration (longer for longer trips) and a start delay (cards of
+// a moving stack trail each other). Each flight ends on its own timer,
 // so quick successive moves (auto-complete) don't cut earlier flights short.
 interface Flight {
   dur: number // s
   delay: number // s
-  lift: number // px
 }
 const flights = ref<Map<Card, Flight>>(new Map())
 // set while a drop is applied: dropped cards start from where the pointer left them
@@ -195,7 +206,6 @@ function markFlying(moves: Array<{ card: Card; from: [number, number]; to: [numb
     const f: Flight = {
       dur: 0.2 + Math.min(dist / (cw * 8), 1) * 0.18,
       delay: moves.length > 1 ? i * 0.035 : 0,
-      lift: wasDropped ? 0 : Math.min(dist * 0.18, cw * 0.7),
     }
     next.set(m.card, f)
     setTimeout(
@@ -218,11 +228,21 @@ const stableItems = computed(() => [...items.value].sort((a, b) => a.card - b.ca
 
 function doMove(m: Move) {
   if (!isLegal(state.value, m, props.settings)) return false
-  const before = foundationCount(state.value)
   const ns = clone(state.value)
   applyMove(ns, m, props.settings)
+  goTo(pos.value + 1, [...hist.value.slice(0, pos.value + 1), ns])
+  return true
+}
+
+// Show another position of the history (or a new one): cards fly to their places.
+function goTo(next: number, newHist = hist.value) {
+  next = Math.max(0, Math.min(newHist.length - 1, next))
+  if (next === pos.value && newHist === hist.value) return
+  const before = foundationCount(state.value)
   const prevPos = new Map(items.value.map((it) => [it.card, [it.x, it.y] as [number, number]]))
-  state.value = ns
+  hist.value = newHist
+  pos.value = next
+  const ns = state.value
   // cards that change place fly above everything until they land
   markFlying(
     items.value
@@ -232,11 +252,30 @@ function doMove(m: Move) {
       })
       .map((it) => ({ card: it.card, from: prevPos.get(it.card) ?? [it.x, it.y], to: [it.x, it.y] })),
   )
-  localStorage.setItem(props.storageKey, JSON.stringify(ns))
+  localStorage.setItem(props.storageKey, JSON.stringify({ hist: hist.value, pos: pos.value }))
   const after = foundationCount(ns)
   if (after !== before) emit('progress', after)
   if (isWon(ns)) emit('won')
-  return true
+}
+
+const canUndo = computed(() => interactive.value && pos.value > 0)
+const canRedo = computed(() => interactive.value && pos.value < hist.value.length - 1)
+function undo() {
+  if (canUndo.value) goTo(pos.value - 1)
+}
+function redo() {
+  if (canRedo.value) goTo(pos.value + 1)
+}
+function scrub(e: Event) {
+  if (interactive.value) goTo(Number((e.target as HTMLInputElement).value))
+}
+function onKey(e: KeyboardEvent) {
+  if (!(e.metaKey || e.ctrlKey) || (e.target as HTMLElement).closest('input, textarea')) return
+  const k = e.key.toLowerCase()
+  if (k === 'z' && !e.shiftKey) undo()
+  else if ((k === 'z' && e.shiftKey) || k === 'y') redo()
+  else return
+  e.preventDefault()
 }
 
 const interactive = computed(
@@ -359,7 +398,8 @@ function dropMove(p: Press, clientX: number, clientY: number): { move: Move; glo
   const col = Math.max(0, Math.min(6, Math.floor((cx - pad + gap / 2) / (cw + gap))))
   const s = state.value
   const src = p.src
-  if (cy < tabY - gap) {
+  // card centre above the midpoint between the top row and the tableau = aiming at the top row
+  if (cy < (pad + tabY) / 2 + ch / 2) {
     if (col < 3) return null
     const card = [...p.cards][0]!
     const glow = { x: left(3 + suitOf(card)), y: pad }
@@ -416,9 +456,6 @@ function cardStyle(it: Item) {
     ...(f && {
       transitionDuration: `${f.dur}s`,
       transitionDelay: `${f.delay}s`,
-      '--dur': `${f.dur}s`,
-      '--delay': `${f.delay}s`,
-      '--lift': `${f.lift}px`,
     }),
   }
 }
@@ -463,6 +500,7 @@ onMounted(() => {
     size.h = entry!.contentRect.height
   })
   ro.observe(root.value!)
+  window.addEventListener('keydown', onKey)
   emit('progress', foundationCount(state.value))
   if (isWon(state.value)) emit('won')
   if (released.value !== Infinity) {
@@ -483,6 +521,7 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   ro?.disconnect()
+  window.removeEventListener('keydown', onKey)
   clearInterval(dealTimer)
   endPress()
 })
@@ -491,6 +530,7 @@ const stockEmptyIcon = computed(() => (canDraw(state.value, props.settings) ? 'r
 </script>
 
 <template>
+  <div class="wrap">
   <div
     ref="root"
     class="board"
@@ -546,7 +586,7 @@ const stockEmptyIcon = computed(() => (canDraw(state.value, props.settings) ? 'r
       @pointerdown="onPointerDown($event, it)"
       @click="it.stock ? clickStock() : undefined"
     >
-      <div class="inner" :class="{ shake: shaking.has(it.card), arc: (flights.get(it.card)?.lift ?? 0) > 0 }">
+      <div class="inner" :class="{ shake: shaking.has(it.card) }">
         <div v-if="it.faceUp" class="face" :class="{ red: face(it.card).red }">
           <div class="idx">
             <span class="r">{{ face(it.card).rank }}</span><span class="s">{{ face(it.card).suit }}</span>
@@ -557,13 +597,121 @@ const stockEmptyIcon = computed(() => (canDraw(state.value, props.settings) ? 'r
       </div>
     </div>
   </div>
+
+  <div class="controls">
+    <button class="secondary icon" :disabled="!canUndo" aria-label="Undo" title="Undo (⌘Z)" @click="undo">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 14L4 9l5-5" /><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" /></svg>
+    </button>
+    <label class="history">
+      <span class="sr-only">Move history</span>
+      <input
+        type="range"
+        min="0"
+        :max="hist.length - 1"
+        :value="pos"
+        :disabled="!interactive || hist.length < 2"
+        :style="{ '--fill': (hist.length > 1 ? (pos / (hist.length - 1)) * 100 : 100) + '%' }"
+        @input="scrub"
+      />
+      <span class="moves">{{ pos }}<span v-if="pos < hist.length - 1" class="of"> / {{ hist.length - 1 }}</span> moves</span>
+    </label>
+    <button class="secondary icon" :disabled="!canRedo" aria-label="Redo" title="Redo (⇧⌘Z)" @click="redo">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 14l5-5-5-5" /><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13" /></svg>
+    </button>
+  </div>
+  </div>
 </template>
 
 <style scoped>
+.wrap {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+.controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px 10px;
+}
+.controls svg {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.history {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.history input {
+  appearance: none;
+  -webkit-appearance: none;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+.history input::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 3px;
+  background: linear-gradient(to right, var(--accent) var(--fill), rgba(255, 255, 255, 0.14) var(--fill));
+}
+.history input::-moz-range-track {
+  height: 6px;
+  border-radius: 3px;
+  background: linear-gradient(to right, var(--accent) var(--fill), rgba(255, 255, 255, 0.14) var(--fill));
+}
+.history input::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 22px;
+  height: 22px;
+  margin-top: -8px;
+  border-radius: 50%;
+  background: var(--card);
+  border: 3px solid var(--accent);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.4);
+}
+.history input::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--card);
+  border: 3px solid var(--accent);
+}
+.history input:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.moves {
+  font-size: 12px;
+  color: var(--muted);
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.moves .of {
+  opacity: 0.8;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
 .board {
   position: relative;
   width: 100%;
-  height: 100%;
+  flex: 1;
+  min-height: 0;
   overflow: hidden;
   user-select: none;
   -webkit-user-select: none;
@@ -632,24 +780,6 @@ const stockEmptyIcon = computed(() => (canDraw(state.value, props.settings) ? 'r
   inset: 0;
   border-radius: var(--radius);
   overflow: hidden;
-}
-.inner.arc {
-  animation: arc var(--dur) ease-in-out var(--delay) both;
-}
-/* the outer element slides in a straight line; lifting the inner one makes the path curve */
-@keyframes arc {
-  0% {
-    transform: none;
-    box-shadow: none;
-  }
-  35% {
-    transform: translateY(calc(var(--lift) * -1)) scale(1.07);
-    box-shadow: 0 14px 26px rgba(0, 0, 0, 0.4);
-  }
-  100% {
-    transform: none;
-    box-shadow: none;
-  }
 }
 .inner.shake {
   animation: shake 0.4s ease-in-out;
